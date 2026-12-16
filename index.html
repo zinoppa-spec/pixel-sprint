@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>픽셀 스프린트</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111018; color: #eee; font-family: monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; }
+  canvas { width: min(100vw, 960px, 150vh); aspect-ratio: 16 / 9; image-rendering: pixelated; touch-action: none; }
+  #pad { display: none; gap: 12px; }
+  #pad button { font: bold 22px monospace; padding: 18px 26px; background: #2b2940; color: #ffe066; border: 3px solid #ffe066; touch-action: none; user-select: none; }
+  @media (pointer: coarse) { #pad { display: flex; } }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<div id="pad">
+  <button data-key="ArrowUp">점프</button>
+  <button data-key="Space">달리기</button>
+</div>
+<script>
+"use strict";
+const cv = document.getElementById("game");
+const g = cv.getContext("2d");
+g.setTransform(3, 0, 0, 3, 0, 0);          // 논리 해상도 320x180
+
+const W = 320, H = 180, PPM = 22, PLAYER_X = 80, STEP = 1 / 120;
+const LANES = [112, 130, 148, 166];
+const EVENTS = [
+  { name: "100m 달리기", dist: 100, hurdles: [] },
+  { name: "110m 허들",   dist: 110, hurdles: Array.from({ length: 10 }, (_, i) => 14 + i * 9.2) },
+];
+const COLORS = ["#ff4d4d", "#4da6ff", "#5ee05e", "#c77dff"];
+
+let state = "title", eventIdx = 0, runners = [], timer = 0, countdown = 0, clock = 0, message = "", newBest = false;
+
+const loadBest = i => { try { return Number(localStorage.getItem("pixelSprintBest" + i)) || 0; } catch { return 0; } };
+
+/* ---------- 효과음 ---------- */
+let ac = null;
+function beep(freq, dur = 0.08, type = "square", vol = 0.05) {
+  if (!ac) return;
+  const o = ac.createOscillator(), a = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  a.gain.setValueAtTime(vol, ac.currentTime);
+  a.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(a).connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+const fanfare = notes => notes.forEach((n, i) => setTimeout(() => beep(n, 0.18), i * 130));
+
+/* ---------- 배경음악 (직접 만든 8마디 칩튠) ---------- */
+// 숫자는 MIDI 음높이, 0 은 쉼표. 한 줄이 한 마디(8분음표 8개)
+const MELODY = [
+  76, 79, 84, 79, 81, 79, 76, 0,
+  77, 81, 84, 81, 86, 84, 81, 0,
+  79, 83, 86, 83, 88, 86, 83, 79,
+  84, 0, 79, 76, 72, 0, 79, 0,
+  76, 76, 79, 76, 84, 83, 79, 0,
+  81, 81, 84, 81, 89, 88, 84, 0,
+  86, 84, 83, 81, 79, 81, 83, 86,
+  84, 0, 84, 0, 84, 0, 0, 0,
+];
+const BASS = [48, 53, 55, 48, 48, 53, 55, 48];   // 마디마다 근음
+const hz = n => 440 * Math.pow(2, (n - 69) / 12);
+let muted = false, step = 0, nextNote = 0;
+
+function note(freq, at, dur, type, vol) {
+  const o = ac.createOscillator(), a = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  a.gain.setValueAtTime(vol, at);
+  a.gain.exponentialRampToValueAtTime(0.001, at + dur);
+  o.connect(a).connect(ac.destination);
+  o.start(at); o.stop(at + dur);
+}
+
+function playMusic() {
+  if (!ac) return;
+  // 출발 대기 중에는 조용히, 결과 화면에서는 팡파르가 끝난 뒤에 재생
+  const quiet = muted || document.hidden || state === "ready" || state === "false" || (state === "result" && clock < 1);
+  if (quiet) { step = 0; nextNote = 0; return; }
+  const len = 60 / (state === "race" ? 168 : 138) / 2;   // 경기 중에는 더 빠르게
+  if (nextNote < ac.currentTime) nextNote = ac.currentTime + 0.05;
+  while (nextNote < ac.currentTime + 0.15) {
+    const i = step % MELODY.length, root = BASS[i >> 3];
+    if (MELODY[i]) note(hz(MELODY[i]), nextNote, len * 0.9, "square", 0.025);
+    note(hz(root + (i % 2 ? 12 : 0)), nextNote, len * 0.8, "triangle", 0.07);  // 통통 튀는 베이스
+    if (i % 2) note(6000, nextNote, 0.025, "square", 0.008);                    // 박자
+    nextNote += len; step++;
+  }
+}
+setInterval(playMusic, 25);
+
+/* ---------- 진행 ---------- */
+function newRace() {
+  const cpuTop = [9.4, 9.9, 10.4].sort(() => Math.random() - 0.5);
+  runners = LANES.map((y, i) => ({
+    y, color: COLORS[i], player: i === 2,
+    x: 0, v: 0, air: 0, anim: 0, trip: 0, next: 0, finish: 0, taps: 0, planned: -1, fallen: new Set(),
+    top: 0, react: 0.15 + Math.random() * 0.2,
+  }));
+  runners.filter(r => !r.player).forEach((r, i) => r.top = cpuTop[i] + Math.random() * 0.3);
+  timer = 0; message = ""; newBest = false;
+  countdown = 2.4 + Math.random() * 0.8;
+  state = "ready";
+  beep(440, 0.15);
+}
+
+const player = () => runners.find(r => r.player);
+const jumpHeight = r => r.air > 0 ? Math.sin((1 - r.air / 0.5) * Math.PI) * 16 : 0;
+
+function press(code) {
+  if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+  if (code === "KeyM") { muted = !muted; return; }
+  const run = code === "Space";
+  const jump = code === "ArrowUp" || code === "KeyW" || code === "Enter";
+  const ok = code === "Enter" || code === "Space";
+
+  if (code === "Escape") { state = "title"; return; }
+  if (state === "title") {
+    if (code === "Digit1") eventIdx = 0;
+    else if (code === "Digit2") eventIdx = 1;
+    else if (code.startsWith("Arrow")) eventIdx = 1 - eventIdx;
+    else if (ok) newRace();
+  } else if (state === "ready") {
+    if (run) { state = "false"; clock = 0; message = "부정 출발!"; beep(120, 0.5, "sawtooth", 0.1); }
+  } else if (state === "race") {
+    const p = player();
+    if (p.finish) return;
+    if (run && p.trip <= 0) {
+      p.v = Math.min(12.5, p.v + 1.15);
+      p.taps++;
+      beep(p.taps % 2 ? 150 : 190, 0.03, "triangle", 0.08);
+    }
+    if (jump && p.air <= 0 && p.trip <= 0) { p.air = 0.5; beep(520, 0.12); }
+  } else if ((state === "result" || state === "false") && clock > 1.2) {
+    if (ok) newRace();             // 연타하던 손이 바로 넘기지 않도록 잠시 대기
+  }
+}
+
+function update(dt) {
+  clock += dt;
+  if (state === "ready") {
+    countdown -= dt;
+    if (countdown <= 0) { state = "race"; clock = 0; beep(880, 0.35, "square", 0.1); }
+    return;
+  }
+  if (state !== "race" && state !== "result") return;
+  const ev = EVENTS[eventIdx];
+  timer += dt;
+
+  for (const r of runners) {
+    if (r.finish) r.v *= Math.exp(-1.6 * dt);
+    else if (r.player) r.v *= Math.exp(-(r.air > 0 ? 0.2 : 0.9) * dt);
+    else if (timer > r.react) {
+      const target = r.trip > 0 ? 3 : r.top;
+      r.v += (target - r.v) * 1.3 * dt;
+      // CPU 점프 (가끔 실수한다)
+      const h = ev.hurdles[r.next];
+      if (h !== undefined && r.planned < r.next && h - r.x < r.v * 0.25) {
+        r.planned = r.next;                        // 허들마다 한 번만 판단
+        if (Math.random() > 0.08) r.air = 0.5;     // 가끔 실수한다
+      }
+    }
+    r.trip = Math.max(0, r.trip - dt);
+    if (r.air > 0) r.air = Math.max(0, r.air - dt);
+    r.x += r.v * dt;
+    r.anim += r.v * dt * 1.6;
+
+    const h = ev.hurdles[r.next];
+    if (h !== undefined && r.x >= h) {
+      if (jumpHeight(r) < 7) {
+        r.v *= 0.45; r.trip = 0.35; r.air = 0; r.fallen.add(r.next);
+        if (r.player) beep(90, 0.3, "sawtooth", 0.1);
+      }
+      r.next++;
+    }
+
+    if (!r.finish && r.x >= ev.dist) {
+      r.finish = timer - (r.x - ev.dist) / r.v;
+      if (r.player) finishRace(r);
+    }
+  }
+}
+
+function finishRace(p) {
+  const rank = 1 + runners.filter(r => r !== p && r.finish && r.finish < p.finish).length;
+  message = rank === 1 ? "우승!" : rank + "위";
+  const best = loadBest(eventIdx);
+  newBest = !best || p.finish < best;
+  if (newBest) try { localStorage.setItem("pixelSprintBest" + eventIdx, p.finish.toFixed(2)); } catch {}
+  state = "result"; clock = 0;
+  fanfare(rank === 1 ? [523, 659, 784, 1047] : [392, 330, 262]);
+}
+
+/* ---------- 그리기 ---------- */
+const rect = (x, y, w, h, c) => { g.fillStyle = c; g.fillRect(Math.round(x), Math.round(y), w, h); };
+function text(s, x, y, size = 8, color = "#fff", align = "center") {
+  g.font = `bold ${size}px "DungGeunMo", "Courier New", monospace`;
+  g.textAlign = align; g.textBaseline = "middle";
+  g.fillStyle = "#000"; g.fillText(s, x + 1, y + 1);
+  g.fillStyle = color; g.fillText(s, x, y);
+}
+
+function drawStadium(cam) {
+  rect(0, 0, W, 30, "#5bc8f5");
+  rect(0, 30, W, 46, "#4a4a6a");
+  // 관중석
+  const off = Math.floor(cam * PPM * 0.3);
+  for (let row = 0; row < 6; row++)
+    for (let i = -1; i < 54; i++) {
+      const n = i + Math.floor(off / 6), seed = Math.abs((n * 73 + row * 37) % 11);
+      const bob = state === "result" && (seed + Math.floor(performance.now() / 150)) % 2 ? -1 : 0;
+      const x = i * 6 - (off % 6), y = 34 + row * 7 + bob;
+      rect(x + 1, y, 3, 3, "#f1c27d");
+      rect(x, y + 3, 5, 3, ["#e63946", "#ffd166", "#06d6a0", "#118ab2", "#eee"][seed % 5]);
+    }
+  // 광고판
+  const ad = Math.floor(cam * PPM * 0.6);
+  for (let i = -1; i < 5; i++) {
+    const n = i + Math.floor(ad / 90), x = i * 90 - (ad % 90), k = ((n % 3) + 3) % 3;
+    rect(x, 76, 88, 14, ["#b5179e", "#f77f00", "#2a9d8f"][k]);
+    text(["PIXEL COLA", "8BIT SHOES", "GO! GO!"][k], x + 44, 83, 8);
+  }
+  rect(0, 90, W, 8, "#3a9d3a");
+  rect(0, 98, W, 74, "#c8553d");
+  for (let i = 0; i < 5; i++) rect(0, 98 + i * 18, W, 1, "#f4e9d8");
+  rect(0, 172, W, 8, "#3a9d3a");
+}
+
+const screenX = (meters, cam) => (meters - cam) * PPM + PLAYER_X;
+
+function drawMarks(cam) {
+  const ev = EVENTS[eventIdx];
+  for (let m = 0; m <= ev.dist; m += 10) {
+    const x = screenX(m, cam);
+    if (x > -20 && x < W + 20) text(m + "m", x, 94, 6);
+  }
+  const s = screenX(0, cam) + 8, f = screenX(ev.dist, cam) + 8;
+  rect(s, 98, 2, 73, "#fff");
+  for (let i = 0; i < 18; i++) {
+    rect(f, 99 + i * 4, 3, 4, i % 2 ? "#000" : "#fff");
+    rect(f + 3, 99 + i * 4, 3, 4, i % 2 ? "#fff" : "#000");
+  }
+}
+
+function drawHurdle(x, y, down) {
+  if (x < -20 || x > W + 20) return;
+  if (down) { rect(x + 2, y - 2, 13, 2, "#fff"); rect(x + 12, y - 4, 3, 2, "#d62828"); return; }
+  rect(x, y - 10, 2, 10, "#ddd");
+  rect(x - 2, y - 12, 7, 3, "#fff");
+  rect(x, y - 12, 2, 3, "#d62828");
+}
+
+function drawRunner(r, x) {
+  const y = r.y - jumpHeight(r);
+  rect(x - 5, r.y, 11, 2, "rgba(0,0,0,.25)");
+  const skin = "#f1c27d", hair = "#3b2414", shoe = "#111";
+  const limb = (dx, dy, c) => rect(x + dx, y + dy, 3, 3, c);
+  if (r.trip > 0) {                         // 넘어짐
+    rect(x - 4, y - 9, 9, 5, r.color); limb(5, -12, skin); limb(5, -14, hair);
+    limb(-7, -6, skin); limb(-9, -3, shoe); limb(-2, -4, skin); limb(2, -2, shoe);
+    return;
+  }
+  const moving = r.v > 0.3;
+  const f = r.air > 0 ? 0 : moving ? Math.floor(r.anim) % 4 : -1;
+  const lean = moving ? 2 : 0;
+  // 머리, 몸통
+  rect(x - 2 + lean, y - 21, 6, 6, skin);
+  rect(x - 2 + lean, y - 22, 6, 2, hair);
+  rect(x + 2 + lean, y - 19, 1, 1, "#000");
+  rect(x - 2 + (lean >> 1), y - 15, 6, 7, r.color);
+  rect(x - 2, y - 8, 6, 2, "#222");
+  if (f === -1) {                            // 서 있기
+    rect(x - 1, y - 6, 2, 5, skin); rect(x + 2, y - 6, 2, 5, skin);
+    rect(x - 1, y - 1, 3, 1, shoe); rect(x + 2, y - 1, 3, 1, shoe);
+    rect(x - 3, y - 14, 1, 6, skin); rect(x + 4, y - 14, 1, 6, skin);
+  } else if (f % 2 === 0) {                  // 다리를 벌린 자세
+    const c = f === 0 ? skin : "#d9a866", d = f === 0 ? "#d9a866" : skin;
+    limb(2, -7, c); limb(4, -5, c); limb(6, -4, shoe);
+    limb(-4, -6, d); limb(-6, -4, d); limb(-8, -4, shoe);
+    limb(5, -14, c); limb(7, -16, c); limb(-4, -13, d); limb(-6, -11, d);
+  } else {                                   // 다리를 모은 자세
+    limb(0, -6, skin); limb(0, -3, skin); rect(x, y - 1, 4, 2, shoe);
+    limb(-2, -5, "#d9a866"); limb(-5, -6, shoe);
+    limb(3, -12, skin); limb(-3, -12, "#d9a866");
+  }
+  if (r.player) text("▼", x + lean, y - 27, 6, "#ffe066");
+}
+
+function drawHud() {
+  const ev = EVENTS[eventIdx], p = player();
+  rect(0, 0, W, 28, "rgba(10,10,30,.75)");
+  text(ev.name, 6, 8, 8, "#ffe066", "left");
+  const best = loadBest(eventIdx);
+  text("최고 " + (best ? best.toFixed(2) : "--.--"), 6, 20, 7, "#aaa", "left");
+  text((p.finish || timer).toFixed(2), W - 6, 9, 12, "#fff", "right");
+  text((p.v * 3.6).toFixed(0) + " km/h", W - 6, 21, 7, "#7df9ff", "right");
+  // 진행 막대
+  rect(90, 9, 140, 2, "#888");
+  for (const r of runners)
+    rect(90 + Math.min(1, r.x / ev.dist) * 136, r.player ? 6 : 8, 4, r.player ? 8 : 4, r.color);
+  // 파워 게이지
+  for (let i = 0; i < 20; i++)
+    rect(100 + i * 6, 18, 5, 5, p.v / 12.5 * 20 > i ? (i < 10 ? "#5ee05e" : i < 16 ? "#ffd166" : "#ff4d4d") : "#333");
+}
+
+function panel(x, y, w, h) {
+  rect(x - 2, y - 2, w + 4, h + 4, "#ffe066");
+  rect(x, y, w, h, "rgba(16,14,32,.93)");
+}
+
+function draw() {
+  const p = runners.length ? player() : null;
+  const cam = p ? p.x : 0;
+  drawStadium(cam);
+
+  if (state === "title") {
+    panel(44, 14, 232, 152);
+    text("픽셀 스프린트", W / 2, 34, 22, "#ffe066");
+    EVENTS.forEach((e, i) => {
+      const on = i === eventIdx, best = loadBest(i);
+      text((on ? "▶ " : "  ") + (i + 1) + ". " + e.name + (best ? "  " + best.toFixed(2) + "초" : ""),
+           W / 2, 61 + i * 14, 9, on ? "#fff" : "#777");
+    });
+    text("스페이스바를 연타해서 달리기", W / 2, 98, 8, "#7df9ff");
+    text("↑ / ENTER : 허들 넘기", W / 2, 111, 8, "#7df9ff");
+    text("1 · 2 : 종목 선택    M : 음악 켜고 끄기", W / 2, 126, 7, "#aaa");
+    if (Math.floor(performance.now() / 500) % 2) text("SPACE 를 눌러 시작", W / 2, 148, 10, "#ff8fab");
+    return;
+  }
+
+  const ev = EVENTS[eventIdx];
+  drawMarks(cam);
+  for (const r of runners) {
+    ev.hurdles.forEach((h, i) => {
+      drawHurdle(screenX(h, cam) + 6, r.y, r.fallen.has(i));
+    });
+    drawRunner(r, screenX(r.x, cam));
+  }
+  drawHud();
+
+  if (state === "ready") {
+    text(countdown > 1.6 ? "제자리에..." : "차렷...", W / 2, 60, 18, "#ffe066");
+  } else if (state === "race" && timer < 0.8) {
+    text("출발!", W / 2, 60, 24, "#ff4d4d");
+  } else if (state === "false") {
+    panel(80, 50, 160, 56);
+    text(message, W / 2, 68, 16, "#ff4d4d");
+    text("SPACE : 다시 하기", W / 2, 92, 8);
+  } else if (state === "result") {
+    panel(70, 34, 180, 112);
+    text(message, W / 2, 50, 18, "#ffe066");
+    [...runners].sort((a, b) => (a.finish || 999) - (b.finish || 999)).forEach((r, i) => {
+      const y = 70 + i * 12;
+      rect(100, y - 3, 6, 6, r.color);
+      text((i + 1) + "위 " + (r.player ? "나" : "CPU"), 114, y, 8, r.player ? "#fff" : "#aaa", "left");
+      text(r.finish ? r.finish.toFixed(2) + "초" : "...", 220, y, 8, "#fff", "right");
+    });
+    if (newBest) text("★ 신기록 ★", W / 2, 121, 8, "#7df9ff");
+    text("SPACE 다시 / ESC 처음", W / 2, 135, 7, "#aaa");
+  }
+}
+
+/* ---------- 입력 & 루프 ---------- */
+addEventListener("keydown", e => {
+  if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+  if (!e.repeat) press(e.code);
+});
+document.querySelectorAll("#pad button").forEach(b =>
+  b.addEventListener("pointerdown", e => { e.preventDefault(); press(b.dataset.key); }));
+cv.addEventListener("pointerdown", () => {
+  if (state === "title" || state === "false" || (state === "result" && clock > 1)) press("Enter");
+});
+
+let last = performance.now(), acc = 0;
+function frame(now) {
+  acc += Math.min(0.1, (now - last) / 1000); last = now;
+  while (acc >= STEP) { update(STEP); acc -= STEP; }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
